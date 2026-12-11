@@ -59,7 +59,8 @@ async fn flush(pool: &PgPool, mailer: &AsyncSmtpTransport<Tokio1Executor>, from:
         }
     };
 
-    for (id, recipient, template, payload) in rows {
+    let mut jobs: VecDeque<_> = rows.into();
+    while let Some((id, recipient, template, payload)) = jobs.pop_front() {
         let result = send_one(mailer, from, &recipient, &template, &payload).await;
         match result {
             Ok(_) => {
@@ -147,3 +148,4 @@ fn render(template: &str, payload: &Value) -> anyhow::Result<(String, String)> {
         _ => anyhow::bail!("unknown email template: {template}"),
     }
 }
+use std::collections::VecDeque;
