@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,50 +52,68 @@ pub async fn start_worker(pool: PgPool) {
                 continue;
             }
         };
-        if let Err(error) = flush(&pool, &client, &token).await {
+        if let Err(error) = flush(&pool, &client, &token, ENDPOINT).await {
             tracing::error!(%error, "ZNS outbox flush failed");
         }
     }
 }
 
-async fn flush(pool: &PgPool, client: &reqwest::Client, token: &str) -> anyhow::Result<()> {
+pub(crate) async fn flush(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    token: &str,
+    endpoint: &str,
+) -> anyhow::Result<()> {
     let enabled_templates: Vec<&str> = ["magic_link", "order_confirmed_magic_link"]
         .into_iter()
         .filter(|name| template_id(name).is_ok())
         .collect();
-    // Lock through delivery and status update to prevent concurrent workers sending
-    // the same row. tracking_id is for reconciliation, not guaranteed deduplication.
-    for _ in 0..20 {
-        let mut tx = pool.begin().await?;
-        let row: Option<(Uuid, String, String, Value)> = sqlx::query_as(
-            "SELECT id, recipient, template, payload FROM sms_outbox \
-             WHERE status = 'pending' AND attempts < 3 AND template = ANY($1) \
-             ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED",
-        )
-        .bind(&enabled_templates)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((id, recipient, template, payload)) = row else {
-            break;
-        };
-        let result = async {
-            let body = build_request(id, &recipient, &template, &payload)?;
-            send(client, ENDPOINT, token, &body).await
-        }
-        .await;
-        sqlx::query(
-            "UPDATE sms_outbox SET attempts = attempts + 1, \
-             status = CASE WHEN $2 THEN 'sent' WHEN attempts + 1 >= 3 THEN 'failed' ELSE 'pending' END, \
-             sent_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1",
-        ).bind(id).bind(result.is_ok()).execute(&mut *tx).await?;
-        tx.commit().await?;
-        match result {
-            Ok(message_id) => tracing::info!(%id, %message_id, "ZNS accepted"),
-            Err(error) => {
-                tracing::warn!(%id, %error, "ZNS delivery failed");
-                break;
-            }
-        }
+    let mut jobs: VecDeque<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM sms_outbox WHERE status = 'pending' AND attempts < 3 \
+         AND template = ANY($1) ORDER BY created_at LIMIT 20",
+    )
+    .bind(&enabled_templates)
+    .fetch_all(pool)
+    .await?
+    .into();
+    while let Some(id) = jobs.pop_front() {
+        send_job(pool, client, token, endpoint, id).await?;
+    }
+    Ok(())
+}
+
+async fn send_job(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    token: &str,
+    endpoint: &str,
+    id: Uuid,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(String, String, Value)> = sqlx::query_as(
+        "SELECT recipient, template, payload FROM sms_outbox \
+         WHERE id = $1 AND status = 'pending' AND attempts < 3 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((recipient, template, payload)) = row else {
+        return Ok(());
+    };
+    let result = async {
+        let body = build_request(id, &recipient, &template, &payload)?;
+        send(client, endpoint, token, &body).await
+    }
+    .await;
+    sqlx::query(
+        "UPDATE sms_outbox SET attempts = attempts + 1, \
+         status = CASE WHEN $2 THEN 'sent' WHEN attempts + 1 >= 3 THEN 'failed' ELSE 'pending' END, \
+         sent_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1",
+    ).bind(id).bind(result.is_ok()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    match result {
+        Ok(message_id) => tracing::info!(%id, %message_id, "ZNS accepted"),
+        Err(error) => tracing::warn!(%id, %error, "ZNS delivery failed"),
     }
     Ok(())
 }

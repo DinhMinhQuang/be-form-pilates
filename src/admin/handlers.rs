@@ -1648,6 +1648,34 @@ mod zns_delivery_tests {
                 .unwrap()
                 .starts_with("FORM-")
         );
+        // Exercise the worker's VecDeque batch against a local ZNS stand-in.
+        let zns_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zns_url = format!(
+            "http://{}/message/template",
+            zns_listener.local_addr().unwrap()
+        );
+        let zns_app = axum::Router::new().route(
+            "/message/template",
+            axum::routing::post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["phone"], "84901234567");
+                assert_eq!(body["template_data"]["name"], "Test Student");
+                Json(json!({"error": 0, "data": {"msg_id": "test-zns-id"}}))
+            }),
+        );
+        let zns_server = tokio::spawn(async move {
+            axum::serve(zns_listener, zns_app).await.unwrap();
+        });
+        crate::zns::flush(&pool, &client, "test-access-token", &zns_url)
+            .await
+            .unwrap();
+        let (status, attempts): (String, i32) =
+            sqlx::query_as("SELECT status, attempts FROM sms_outbox WHERE id = $1")
+                .bind(Uuid::parse_str(outbox["id"].as_str().unwrap()).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), attempts), ("sent", 1));
+        zns_server.abort();
         let login_token = payload["login_token"].as_str().unwrap();
         assert_eq!(
             client
